@@ -1,0 +1,72 @@
+# 遠端心跳檢查：交易程式每小時把時間寫進 secret gist；這裡每小時檢查一次，超過 90 分鐘沒更新就推 LINE。
+# 這是唯一能發現「電腦當機／斷電／斷網」的機制（本機看門狗會跟著電腦一起死）。
+# 需要的 repo secrets：HEARTBEAT_GIST_ID、HEARTBEAT_GH_TOKEN（只有 gist 權限）、LINE_CHANNEL_ACCESS_TOKEN、LINE_USER_ID
+# 推播頻率：過期後第一次檢查到就推，之後每 6 小時提醒一次，避免整夜洗版。
+# 為什麼在獨立公開 repo：2026-12-11 原本放在私人 repo crypto_quant，排程 0 次觸發（手動執行正常），
+#   懷疑免費帳號私人 repo 的排程限制，改放公開 repo。本 repo 只有這個檔，金鑰都在 repo secrets。
+name: heartbeat-check
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: 檢查心跳
+        env:
+          GIST_ID: ${{ secrets.HEARTBEAT_GIST_ID }}
+          GH_TOKEN: ${{ secrets.HEARTBEAT_GH_TOKEN }}
+          LINE_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_USER: ${{ secrets.LINE_USER_ID }}
+        shell: python
+        run: |
+          import json, os, urllib.request
+          from datetime import datetime, timedelta, timezone
+
+          STALE_MIN = 90
+
+          def push(text):
+              # 與本機 cq/live/notify.text_bubble 同版型：紅底標題（遠端只送緊急）＋可換行內文
+              now_tpe = datetime.now(timezone(timedelta(hours=8))).strftime("%m/%d %H:%M")
+              bubble = {"type": "bubble",
+                        "header": {"type": "box", "layout": "horizontal", "backgroundColor": "#B91C1C",
+                                   "paddingAll": "12px", "contents": [
+                                       {"type": "text", "text": "🚨 CQ遠端 緊急", "weight": "bold", "size": "md",
+                                        "color": "#FFFFFF", "flex": 3},
+                                       {"type": "text", "text": now_tpe, "size": "xs", "color": "#CBD5E1",
+                                        "align": "end", "gravity": "center", "flex": 2}]},
+                        "body": {"type": "box", "layout": "vertical", "paddingAll": "14px", "contents": [
+                            {"type": "text", "text": text[:2000], "wrap": True, "size": "sm", "color": "#1E293B"}]}}
+              req = urllib.request.Request(
+                  "https://api.line.me/v2/bot/message/push",
+                  data=json.dumps({"to": os.environ["LINE_USER"],
+                                   "messages": [{"type": "flex", "altText": text[:400],
+                                                 "contents": bubble}]}).encode(),
+                  headers={"Authorization": "Bearer " + os.environ["LINE_TOKEN"],
+                           "Content-Type": "application/json"})
+              print("LINE", urllib.request.urlopen(req, timeout=15).status)
+
+          req = urllib.request.Request(
+              "https://api.github.com/gists/" + os.environ["GIST_ID"],
+              headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                       "Accept": "application/vnd.github+json"})
+          try:
+              gist = json.load(urllib.request.urlopen(req, timeout=15))
+              content = gist["files"]["heartbeat.txt"]["content"].split()
+              ts = datetime.strptime(content[0], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+              status = content[1] if len(content) > 1 else "?"
+          except Exception as e:
+              push(f"[CQ遠端] 讀不到心跳 gist：{e}")
+              raise
+
+          age = (datetime.now(timezone.utc) - ts).total_seconds() / 60
+          print(f"last={content[0]} status={status} age_min={age:.0f}")
+          if age > STALE_MIN and (age < STALE_MIN + 60 or int(age // 60) % 6 == 0):
+              push(f"[CQ遠端] 🚨 交易程式 {age/60:.1f} 小時沒有心跳（最後 {content[0]}，{status}）。"
+                   "可能是電腦當機、斷電、斷網或 Windows Update 重開機。交易所端停損單仍有效。")
